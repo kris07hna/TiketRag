@@ -1,0 +1,148 @@
+"""Idempotent ingestion pipeline coordinating Outbox, GraphStore, and VectorStore."""
+
+from dataclasses import dataclass
+
+from tiketrag.ingestion.graph_writer import GraphStore
+from tiketrag.ingestion.outbox import OutboxRepository
+from tiketrag.ingestion.vector_indexer import Embedder, PassageRecord, VectorStore
+from tiketrag.schemas import SectionType, TicketTree
+
+
+@dataclass
+class IngestionSummary:
+    """Result counts for an ingestion batch."""
+
+    processed: int = 0
+    skipped: int = 0
+    deleted: int = 0
+    failed: int = 0
+
+
+def extract_passages(
+    ticket: TicketTree,
+    embedding_model: str = "nomic-embed-text",
+    index_version: str = "v1",
+) -> list[PassageRecord]:
+    """Decompose a TicketTree into versioned, ACL-scoped searchable passages."""
+    base_kwargs = {
+        "ticket_id": ticket.ticket_id,
+        "tenant_id": ticket.tenant_id,
+        "project_id": ticket.project_id,
+        "source_version": ticket.source_version,
+        "allowed_groups": ticket.acl.allowed_groups,
+        "priority": ticket.fields.priority.value if ticket.fields.priority else None,
+        "root_cause": ticket.fields.root_cause,
+        "impact_area": ticket.fields.impact_area,
+        "embedding_model": embedding_model,
+        "index_version": index_version,
+    }
+    passages: list[PassageRecord] = []
+
+    if ticket.description and ticket.description.text.strip():
+        passages.append(
+            PassageRecord(
+                passage_id=f"{ticket.ticket_id}::desc::{ticket.source_version}",
+                section=SectionType.DESCRIPTION,
+                section_ref="Description",
+                text=f"{ticket.title}\n{ticket.description.text}",
+                **base_kwargs,  # type: ignore[arg-type]
+            )
+        )
+
+    fields_summary = (
+        f"Title: {ticket.title} | Status: {ticket.fields.status} | "
+        f"Priority: {ticket.fields.priority.value if ticket.fields.priority else 'unset'} | "
+        f"Root Cause: {ticket.fields.root_cause or 'unknown'} | "
+        f"Impact Area: {ticket.fields.impact_area or 'unknown'}"
+    )
+    passages.append(
+        PassageRecord(
+            passage_id=f"{ticket.ticket_id}::fields::{ticket.source_version}",
+            section=SectionType.FIELDS,
+            section_ref="Fields",
+            text=fields_summary,
+            **base_kwargs,  # type: ignore[arg-type]
+        )
+    )
+
+    for comment in ticket.comments:
+        if comment.body.strip():
+            passages.append(
+                PassageRecord(
+                    passage_id=f"{ticket.ticket_id}::comment::{comment.comment_id}::{ticket.source_version}",
+                    section=SectionType.COMMENT,
+                    section_ref=f"Comment #{comment.comment_id}",
+                    text=comment.body,
+                    **base_kwargs,  # type: ignore[arg-type]
+                )
+            )
+
+    if ticket.reproduction_steps:
+        steps_text = "\n".join(
+            f"Step {s.step_number}: {s.instruction}"
+            + (f" (Expected: {s.expected_outcome})" if s.expected_outcome else "")
+            for s in ticket.reproduction_steps
+        )
+        passages.append(
+            PassageRecord(
+                passage_id=f"{ticket.ticket_id}::repro::{ticket.source_version}",
+                section=SectionType.REPRODUCTION_STEPS,
+                section_ref="Reproduction Steps",
+                text=steps_text,
+                **base_kwargs,  # type: ignore[arg-type]
+            )
+        )
+
+    return passages
+
+
+class IngestionPipeline:
+    """Coordinates idempotent ingestion across Outbox, GraphStore, and VectorStore."""
+
+    def __init__(
+        self,
+        outbox: OutboxRepository,
+        graph_store: GraphStore,
+        vector_store: VectorStore,
+        embedder: Embedder,
+        index_version: str = "v1",
+    ) -> None:
+        self._outbox = outbox
+        self._graph = graph_store
+        self._vector = vector_store
+        self._embedder = embedder
+        self._index_version = index_version
+
+    def ingest_batch(self, tickets: list[TicketTree], trace_id: str) -> IngestionSummary:
+        """Ingest a batch of TicketTrees idempotently."""
+        summary = IngestionSummary()
+        for ticket in tickets:
+            enqueued = self._outbox.enqueue(ticket.ticket_id, ticket.source_version, trace_id)
+            if not enqueued:
+                summary.skipped += 1
+                continue
+
+            try:
+                if ticket.deleted:
+                    self._graph.delete_ticket_tree(ticket.ticket_id)
+                    self._vector.delete_ticket_passages(ticket.ticket_id)
+                    self._outbox.mark_completed(ticket.ticket_id, ticket.source_version)
+                    summary.deleted += 1
+                    continue
+
+                self._graph.upsert_ticket_tree(ticket)
+                passages = extract_passages(
+                    ticket,
+                    embedding_model=self._embedder.model_name,
+                    index_version=self._index_version,
+                )
+                self._vector.delete_ticket_passages(ticket.ticket_id)
+                if passages:
+                    vectors = self._embedder.embed_texts([p.text for p in passages])
+                    self._vector.upsert_passages(passages, vectors)
+                self._outbox.mark_completed(ticket.ticket_id, ticket.source_version)
+                summary.processed += 1
+            except Exception as exc:
+                self._outbox.mark_failed(ticket.ticket_id, ticket.source_version, str(exc))
+                summary.failed += 1
+        return summary
