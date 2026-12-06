@@ -53,3 +53,14 @@ services:
       - "11434:11434"
     volumes:
       - ./ollama_models:/root/.ollama
+
+  localai:
+    image: localai/localai:latest-cpu
+    container_name: tiketrag-localai
+    ports:
+      - "8080:8080"
+    environment:
+      THREADS: "4"
+      CONTEXT_SIZE: "4096"
+    volumes:
+      - "${LOCALAI_MODELS_DIR:-/media/aswin/New Volume1/lmmodel/models}:/models"

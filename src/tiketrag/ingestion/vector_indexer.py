@@ -116,6 +116,37 @@ class OllamaEmbedder:
                 client.close()
 
 
+class LocalAIEmbedder:
+    """OpenAI-compatible LocalAI embedding client (/v1/embeddings)."""
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:8080",
+        model_name: str = "nomic-embed-text",
+        client: httpx.Client | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self.model_name = model_name
+        self._client = client
+
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        owns_client = self._client is None
+        client = self._client or httpx.Client(timeout=30.0)
+        try:
+            resp = client.post(
+                f"{self._base_url}/v1/embeddings",
+                json={"model": self.model_name, "input": texts},
+            )
+            resp.raise_for_status()
+            items = sorted(resp.json()["data"], key=lambda item: int(item["index"]))
+            return [list(item["embedding"]) for item in items]
+        finally:
+            if owns_client:
+                client.close()
+
+
 class VectorStore(Protocol):
     """Protocol for ACL-aware passage vector storage."""
 

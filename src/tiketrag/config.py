@@ -18,8 +18,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://tiketrag:localdevpassword@localhost:5432/tiketrag"
 
     ollama_base_url: str = "http://localhost:11434"
+    localai_base_url: str = "http://localhost:8080"
     embedding_model: str = "nomic-embed-text"
-    llm_model: str = "qwen2.5:3b"
+    llm_model: str = "qwen3-4b-uncensored-q4"
     index_version: str = "v1"
 
     plane_base_url: str = ""
