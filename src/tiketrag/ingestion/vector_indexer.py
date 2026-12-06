@@ -101,7 +101,7 @@ class OllamaEmbedder:
         if not texts:
             return []
         owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=30.0)
+        client = self._client or httpx.Client(timeout=30.0, trust_env=False)
         try:
             resp = client.post(
                 f"{self._base_url}/api/embed",
@@ -133,7 +133,7 @@ class LocalAIEmbedder:
         if not texts:
             return []
         owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=30.0)
+        client = self._client or httpx.Client(timeout=30.0, trust_env=False)
         try:
             resp = client.post(
                 f"{self._base_url}/v1/embeddings",
@@ -162,6 +162,7 @@ class VectorStore(Protocol):
         priority: str | None = None,
         root_cause: str | None = None,
         impact_area: str | None = None,
+        ticket_ids: list[str] | None = None,
     ) -> list[VectorHit]: ...
 
 
@@ -188,13 +189,17 @@ class InMemoryVectorStore:
         priority: str | None = None,
         root_cause: str | None = None,
         impact_area: str | None = None,
+        ticket_ids: list[str] | None = None,
     ) -> list[VectorHit]:
         scored: list[VectorHit] = []
         caller_groups = set(acl.groups)
+        allowed_tids = set(ticket_ids) if ticket_ids else None
         for rec, vec in self._records.values():
             if rec.tenant_id != acl.tenant_id:
                 continue
             if not (set(rec.allowed_groups) & caller_groups):
+                continue
+            if allowed_tids is not None and rec.ticket_id not in allowed_tids:
                 continue
             if priority and rec.priority != priority:
                 continue
@@ -280,11 +285,14 @@ class QdrantVectorIndexer:
         priority: str | None = None,
         root_cause: str | None = None,
         impact_area: str | None = None,
+        ticket_ids: list[str] | None = None,
     ) -> list[VectorHit]:
         must_filters: list[FieldCondition] = [
             FieldCondition(key="tenant_id", match=MatchValue(value=acl.tenant_id)),
             FieldCondition(key="allowed_groups", match=MatchAny(any=acl.groups)),
         ]
+        if ticket_ids:
+            must_filters.append(FieldCondition(key="ticket_id", match=MatchAny(any=ticket_ids)))
         if priority:
             must_filters.append(FieldCondition(key="priority", match=MatchValue(value=priority)))
         if root_cause:

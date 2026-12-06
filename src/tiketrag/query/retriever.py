@@ -27,15 +27,6 @@ class HybridRetriever:
         query_vec = self._embedder.embed_texts([plan.raw_question])[0]
         prio = plan.priority.value if plan.priority else None
 
-        hits = self._vector.search_passages(
-            query_vector=query_vec,
-            acl=plan.acl_context,
-            top_k=self._max_items * 2,
-            priority=prio,
-            root_cause=plan.root_cause,
-            impact_area=plan.impact_area,
-        )
-
         # If exact ticket IDs were requested, expand authorized graph neighbors
         allowed_ticket_ids: set[str] = set(plan.ticket_ids)
         for tid in plan.ticket_ids:
@@ -43,9 +34,15 @@ class HybridRetriever:
             for neighbor in neighbors:
                 allowed_ticket_ids.add(neighbor.ticket_id)
 
-        # Filter to exact ticket_ids + neighbors when ticket_ids are specified
-        if plan.ticket_ids:
-            hits = [h for h in hits if h.ticket_id in allowed_ticket_ids]
+        hits = self._vector.search_passages(
+            query_vector=query_vec,
+            acl=plan.acl_context,
+            top_k=self._max_items * 2,
+            priority=prio,
+            root_cause=plan.root_cause,
+            impact_area=plan.impact_area,
+            ticket_ids=list(allowed_ticket_ids) if plan.ticket_ids else None,
+        )
 
         ranked = _rank_and_dedup(hits, plan.intent, self._max_items)
         items = [

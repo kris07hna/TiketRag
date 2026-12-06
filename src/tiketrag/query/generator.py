@@ -134,7 +134,7 @@ class LocalAIAnswerModel:
         user_msg = f"Question: {plan.raw_question}\n\nEvidence:\n{evidence_text}"
 
         owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=90.0)
+        client = self._client or httpx.Client(timeout=180.0, trust_env=False)
         try:
             resp = client.post(
                 f"{self._base_url}/v1/chat/completions",
@@ -149,7 +149,11 @@ class LocalAIAnswerModel:
                 },
             )
             resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
+            content = str(resp.json()["choices"][0]["message"]["content"]).strip()
+            if content.startswith("```"):
+                content = content.strip("`")
+                if content.startswith("json"):
+                    content = content[4:].strip()
             raw_json = json.loads(content)
             raw_json["model_version"] = self.model_version
             raw_json["index_version"] = self._index_version
