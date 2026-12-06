@@ -1,0 +1,117 @@
+[
+  {
+    "ticket_id": "TKT-101",
+    "tenant_id": "acme",
+    "project_id": "PAYMENTS",
+    "source_version": "v1",
+    "title": "Checkout timeout on 3DS redirect",
+    "description": {
+      "node_id": "TKT-101#desc",
+      "text": "Users experience a 30s timeout during 3DS challenge on mobile Safari."
+    },
+    "fields": {
+      "priority": "high",
+      "status": "Open",
+      "root_cause": "Gateway connection pool exhaustion",
+      "impact_area": "Checkout",
+      "extra": {"region": "eu-west-1"}
+    },
+    "comments": [
+      {
+        "comment_id": "C-101-1",
+        "author_id": "eng-alice",
+        "created_at": "2026-12-01T10:00:00Z",
+        "body": "Reproduced on staging with 50 concurrent 3DS sessions.",
+        "visibility": "internal"
+      }
+    ],
+    "reproduction_steps": [
+      {
+        "step_number": 1,
+        "instruction": "Initiate card payment with 3DS enabled.",
+        "expected_outcome": "Redirect completes within 2s."
+      },
+      {
+        "step_number": 2,
+        "instruction": "Simulate 50 concurrent checkout requests.",
+        "expected_outcome": "No HTTP 504 gateway timeout."
+      }
+    ],
+    "edges": [
+      {
+        "edge_type": "CLONE_FROM",
+        "target_ticket_id": "TKT-088",
+        "inferred": false
+      }
+    ],
+    "acl": {
+      "tenant_id": "acme",
+      "project_id": "PAYMENTS",
+      "allowed_groups": ["payments-eng", "support-l2"],
+      "visibility": "internal"
+    },
+    "deleted": false
+  },
+  {
+    "ticket_id": "TKT-088",
+    "tenant_id": "acme",
+    "project_id": "PAYMENTS",
+    "source_version": "v2",
+    "title": "3DS connection pool leak under burst traffic",
+    "description": {
+      "node_id": "TKT-088#desc",
+      "text": "HTTP client connections to the 3DS provider were not closed on cancel."
+    },
+    "fields": {
+      "priority": "critical",
+      "status": "Resolved",
+      "root_cause": "Unclosed HTTP keep-alive sockets",
+      "impact_area": "Checkout",
+      "extra": {}
+    },
+    "comments": [],
+    "reproduction_steps": [],
+    "edges": [
+      {
+        "edge_type": "CLONE_TO",
+        "target_ticket_id": "TKT-101",
+        "inferred": false
+      }
+    ],
+    "acl": {
+      "tenant_id": "acme",
+      "project_id": "PAYMENTS",
+      "allowed_groups": ["payments-eng", "support-l2"],
+      "visibility": "internal"
+    },
+    "deleted": false
+  },
+  {
+    "ticket_id": "TKT-SEC-901",
+    "tenant_id": "acme",
+    "project_id": "SECURITY",
+    "source_version": "v1",
+    "title": "Restricted key rotation incident",
+    "description": {
+      "node_id": "TKT-SEC-901#desc",
+      "text": "Confidential security incident for restricted-sec group only."
+    },
+    "fields": {
+      "priority": "critical",
+      "status": "Closed",
+      "root_cause": "Expired signing key",
+      "impact_area": "Auth",
+      "extra": {}
+    },
+    "comments": [],
+    "reproduction_steps": [],
+    "edges": [],
+    "acl": {
+      "tenant_id": "acme",
+      "project_id": "SECURITY",
+      "allowed_groups": ["security-ops"],
+      "visibility": "restricted"
+    },
+    "deleted": false
+  }
+]

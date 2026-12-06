@@ -1,0 +1,3 @@
+ticket_id,tenant_id,project_id,source_version,title,priority,status,root_cause,impact_area,allowed_groups,description
+TKT-201,acme,BILLING,v1,Invoice PDF export fails for non-ASCII names,medium,Open,Missing UTF-8 font fallback,Billing,billing-eng|support-l2,Invoice generator crashes when customer name contains accented characters.
+TKT-202,acme,BILLING,v1,Duplicate webhook triggers double charge,critical,Resolved,Missing idempotency key check,Billing,billing-eng,Payment webhook replay caused duplicate ledger entries.
