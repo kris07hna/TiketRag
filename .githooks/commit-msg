@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+commit_msg_file="$1"
+first_line="$(head -n 1 "$commit_msg_file")"
+
+# Allow merge commits
+if [[ "$first_line" =~ ^Merge\  ]]; then
+  exit 0
+fi
+
+pattern='^(feat|fix|docs|chore|refactor|test|ci|conductor)(\([a-z0-9_-]+\))?: .{3,}'
+if ! [[ "$first_line" =~ $pattern ]]; then
+  echo "ERROR: Commit message must follow Conventional Commits:"
+  echo "  <type>(<scope>): <description>"
+  echo "  Allowed types: feat, fix, docs, chore, refactor, test, ci, conductor"
+  echo "  Example: feat(query): add hybrid retriever"
+  exit 1
+fi

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Block direct commits to main (override with ALLOW_MAIN_COMMIT=1 if needed)
+branch="$(git rev-parse --abbrev-ref HEAD)"
+if [[ "$branch" == "main" && "${ALLOW_MAIN_COMMIT:-0}" != "1" ]]; then
+  echo "ERROR: Direct commits to 'main' are blocked for 2-developer collaboration."
+  echo "Create a feature branch: git checkout -b feat/<stream>-<short-name>"
+  echo "(Emergency override: ALLOW_MAIN_COMMIT=1 git commit ...)"
+  exit 1
+fi
+
+# 2. Block secrets / .env files
+staged_files="$(git diff --cached --name-only --diff-filter=ACM)"
+for file in $staged_files; do
+  if [[ "$file" == ".env" || "$file" == .env.* ]] && [[ "$file" != ".env.example" ]]; then
+    echo "ERROR: Refusing to commit secret/env file: $file"
+    exit 1
+  fi
+  if [[ "$file" == *.pem || "$file" == *.key ]]; then
+    echo "ERROR: Refusing to commit key/certificate file: $file"
+    exit 1
+  fi
+done
+
+# 3. Lint & format staged Python files
+py_files="$(echo "$staged_files" | grep -E '\.py$' || true)"
+if [[ -n "$py_files" ]]; then
+  if [[ -x ".venv/bin/ruff" ]]; then
+    echo "$py_files" | xargs .venv/bin/ruff check
+    echo "$py_files" | xargs .venv/bin/ruff format --check
+  else
+    echo "WARNING: .venv/bin/ruff not found; run 'uv sync --no-install-project'"
+    exit 1
+  fi
+fi

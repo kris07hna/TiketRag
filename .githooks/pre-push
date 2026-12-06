@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ -x ".venv/bin/mypy" && -x ".venv/bin/pytest" ]]; then
+  echo "Running mypy strict type check..."
+  .venv/bin/mypy src/
+  echo "Running pytest suite..."
+  .venv/bin/pytest
+else
+  echo "ERROR: .venv tools missing. Run 'uv sync --no-install-project' first."
+  exit 1
+fi
