@@ -26,6 +26,8 @@ from tiketrag.query.generator import (
     AnswerModel,
     DeterministicExtractiveAnswerModel,
     GroundedAnswerGenerator,
+    LocalAIAnswerModel,
+    OllamaAnswerModel,
 )
 from tiketrag.query.parser import QueryParser
 from tiketrag.query.retriever import HybridRetriever
@@ -81,7 +83,22 @@ def create_app(
     graph = graph_store or InMemoryGraphStore()
     vector = vector_store or InMemoryVectorStore()
     emb = embedder or DeterministicTestEmbedder()
-    model = answer_model or DeterministicExtractiveAnswerModel()
+    if answer_model is not None:
+        model: AnswerModel = answer_model
+    elif cfg.llm_provider == "localai":
+        model = LocalAIAnswerModel(
+            base_url=cfg.localai_base_url,
+            model_name=cfg.llm_model,
+            index_version=cfg.index_version,
+        )
+    elif cfg.llm_provider == "ollama":
+        model = OllamaAnswerModel(
+            base_url=cfg.ollama_base_url,
+            model_name=cfg.llm_model,
+            index_version=cfg.index_version,
+        )
+    else:
+        model = DeterministicExtractiveAnswerModel()
 
     pipeline = IngestionPipeline(
         outbox=outbox_repo,

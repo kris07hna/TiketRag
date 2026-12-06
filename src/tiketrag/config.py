@@ -17,6 +17,7 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://tiketrag:localdevpassword@localhost:5432/tiketrag"
 
+    llm_provider: str = "deterministic"
     ollama_base_url: str = "http://localhost:11434"
     localai_base_url: str = "http://localhost:8080"
     embedding_model: str = "nomic-embed-text"
