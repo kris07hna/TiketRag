@@ -1,13 +1,17 @@
 """FastAPI application exposing ingestion, Q&A, feedback, and operational endpoints."""
 
+import ast
+import json
+import operator
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from tiketrag import __version__
@@ -77,7 +81,52 @@ class DirectChatRequest(BaseModel):
 
     message: str = Field(min_length=1)
     model: str = "qwen3-4b-uncensored-q4"
-    max_tokens: int = 512
+    max_tokens: int = 160
+    enable_tools: bool = False
+
+
+_SAFE_CHAT_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_system_status",
+            "description": "Get indexed ticket count, pending jobs, and DLQ count.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calculate",
+            "description": "Evaluate a basic arithmetic expression (e.g. '42 * 1.5').",
+            "parameters": {
+                "type": "object",
+                "properties": {"expression": {"type": "string"}},
+                "required": ["expression"],
+            },
+        },
+    },
+]
+
+_BIN_OPS: dict[type[ast.operator], Any] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+}
+
+
+def _safe_eval_expr(expr: str) -> str:
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int | float):
+            return float(node.value)
+        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            return float(_BIN_OPS[type(node.op)](_eval(node.left), _eval(node.right)))
+        raise ValueError("Unsupported expression")
+
+    return str(_eval(ast.parse(expr.strip(), mode="eval")))
 
 
 def create_app(
@@ -211,46 +260,130 @@ def create_app(
     @app.post("/chat/direct")
     def direct_chat(req: DirectChatRequest) -> dict[str, Any]:
         t0 = time.perf_counter()
+        messages: list[dict[str, Any]] = [{"role": "user", "content": req.message}]
+        tool_traces: list[dict[str, Any]] = []
+        total_prompt = 0
+        total_comp = 0
         try:
             with httpx.Client(timeout=180.0, trust_env=False) as client:
-                resp = client.post(
-                    f"{cfg.localai_base_url.rstrip('/')}/v1/chat/completions",
-                    json={
+                for _ in range(3):
+                    body: dict[str, Any] = {
                         "model": req.model,
-                        "messages": [{"role": "user", "content": req.message}],
+                        "messages": messages,
                         "max_tokens": req.max_tokens,
                         "temperature": 0.7,
-                    },
-                )
-                resp.raise_for_status()
-                payload = resp.json()
-                content = str(payload["choices"][0]["message"]["content"])
-                usage = payload.get("usage") or {}
-                prompt_tokens = int(usage.get("prompt_tokens", 0))
-                completion_tokens = int(usage.get("completion_tokens", 0))
-                total_tokens = int(usage.get("total_tokens", prompt_tokens + completion_tokens))
-                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                tok_per_sec = (
-                    round(completion_tokens / (elapsed_ms / 1000.0), 2)
-                    if elapsed_ms > 0 and completion_tokens > 0
-                    else 0.0
-                )
-                return {
-                    "model": req.model,
-                    "reply": content,
-                    "latency_ms": elapsed_ms,
-                    "tokens_per_sec": tok_per_sec,
-                    "usage": {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total_tokens,
-                    },
-                }
+                    }
+                    if req.enable_tools:
+                        body["tools"] = _SAFE_CHAT_TOOLS
+                        body["tool_choice"] = "auto"
+                    resp = client.post(
+                        f"{cfg.localai_base_url.rstrip('/')}/v1/chat/completions",
+                        json=body,
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    usage = payload.get("usage") or {}
+                    total_prompt += int(usage.get("prompt_tokens", 0))
+                    total_comp += int(usage.get("completion_tokens", 0))
+                    msg = payload["choices"][0]["message"]
+                    tool_calls = msg.get("tool_calls") or []
+                    if not req.enable_tools or not tool_calls:
+                        content = str(msg.get("content") or "")
+                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        tok_s = (
+                            round(total_comp / (elapsed_ms / 1000.0), 2)
+                            if elapsed_ms > 0 and total_comp > 0
+                            else 0.0
+                        )
+                        return {
+                            "model": req.model,
+                            "reply": content,
+                            "tool_calls": tool_traces,
+                            "latency_ms": elapsed_ms,
+                            "tokens_per_sec": tok_s,
+                            "usage": {
+                                "prompt_tokens": total_prompt,
+                                "completion_tokens": total_comp,
+                                "total_tokens": total_prompt + total_comp,
+                            },
+                        }
+                    messages.append(msg)
+                    for tc in tool_calls:
+                        fn_name = tc["function"]["name"]
+                        raw_args = tc["function"].get("arguments") or "{}"
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                        if fn_name == "get_system_status":
+                            result = json.dumps(operator_status())
+                        elif fn_name == "calculate":
+                            result = _safe_eval_expr(str(args.get("expression", "0")))
+                        else:
+                            result = json.dumps({"error": f"Unknown tool: {fn_name}"})
+                        tool_traces.append({"tool": fn_name, "args": args, "result": result})
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.get("id", fn_name),
+                                "content": result,
+                            }
+                        )
+                raise HTTPException(status_code=502, detail="Exceeded max tool call turns")
         except httpx.HTTPStatusError as exc:
             detail = f"HTTP {exc.response.status_code} from {exc.request.url}: {exc.response.text}"
             raise HTTPException(status_code=502, detail=detail) from exc
         except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=f"{type(exc).__name__}: {exc}") from exc
+
+    @app.post("/chat/stream")
+    def direct_chat_stream(req: DirectChatRequest) -> StreamingResponse:
+        def event_stream() -> Iterator[str]:
+            t0 = time.perf_counter()
+            chunks = 0
+            try:
+                with (
+                    httpx.Client(timeout=180.0, trust_env=False) as client,
+                    client.stream(
+                        "POST",
+                        f"{cfg.localai_base_url.rstrip('/')}/v1/chat/completions",
+                        json={
+                            "model": req.model,
+                            "messages": [{"role": "user", "content": req.message}],
+                            "max_tokens": req.max_tokens,
+                            "temperature": 0.7,
+                            "stream": True,
+                        },
+                    ) as resp,
+                ):
+                    if resp.status_code >= 400:
+                        body = resp.read().decode("utf-8", errors="replace")
+                        err = json.dumps({"error": f"HTTP {resp.status_code}: {body}"})
+                        yield f"data: {err}\n\n"
+                        return
+                    for line in resp.iter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        raw = line[6:].strip()
+                        if raw == "[DONE]":
+                            break
+                        data = json.loads(raw)
+                        delta = data.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                        if delta:
+                            chunks += 1
+                            yield f"data: {json.dumps({'delta': delta})}\n\n"
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    tok_s = round(chunks / (elapsed_ms / 1000.0), 2) if elapsed_ms > 0 else 0.0
+                    done_payload = json.dumps(
+                        {
+                            "done": True,
+                            "latency_ms": elapsed_ms,
+                            "completion_tokens": chunks,
+                            "tokens_per_sec": tok_s,
+                        }
+                    )
+                    yield f"data: {done_payload}\n\n"
+            except Exception as exc:
+                yield f"data: {json.dumps({'error': f'{type(exc).__name__}: {exc}'})}\n\n"
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
 
     @app.get("/chat", response_class=HTMLResponse)
     def chat_ui() -> str:
@@ -302,6 +435,15 @@ button { background: #2563eb; border: none; cursor: pointer; font-weight: 600; }
     <option value="qwen3-4b-uncensored-q4">qwen3-4b-uncensored-q4</option>
     <option value="qwen3-0.6b-heretic">qwen3-0.6b-heretic</option>
   </select>
+  <select id="max_tok" title="Max output tokens">
+    <option value="128">128 tok (fast)</option>
+    <option value="160" selected>160 tok (balanced)</option>
+    <option value="256">256 tok</option>
+    <option value="512">512 tok (slow)</option>
+  </select>
+  <label style="display:flex;align-items:center;gap:.3rem;font-size:.85rem">
+    <input type="checkbox" id="tools" style="flex:none" /> Tools
+  </label>
   <input id="msg" placeholder="Type a message..." />
   <button onclick="send()">Send</button>
 </div>
@@ -323,34 +465,89 @@ function appendErr(text) {
 }
 async function send() {
   const text = msg.value.trim(); if (!text) return; msg.value = '';
-  log.textContent += 'You: ' + text + '\\n';
   const model = document.getElementById('model').value;
+  const max_tokens = parseInt(document.getElementById('max_tok').value, 10);
+  const enable_tools = document.getElementById('tools').checked;
+  if (enable_tools) {
+    log.textContent += 'You: ' + text + '\\n';
+    try {
+      const r = await fetch('/chat/direct', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: text, model, max_tokens, enable_tools: true })
+      });
+      const d = await r.json();
+      if (!r.ok) {
+        const msgErr = `HTTP ${r.status}: ${d.detail || JSON.stringify(d)}`;
+        appendErr(msgErr);
+        log.textContent += 'ERROR: ' + msgErr + '\\n\\n';
+      } else {
+        for (const tc of (d.tool_calls || [])) {
+          log.textContent += `[Tool ${tc.tool}(${JSON.stringify(tc.args)}) -> ${tc.result}]\\n`;
+        }
+        const u = d.usage || {};
+        sessionTokens += (u.total_tokens || 0);
+        document.getElementById('spd').textContent = `${d.tokens_per_sec} tok/s`;
+        document.getElementById('tok').textContent =
+          `in:${u.prompt_tokens || 0} out:${u.completion_tokens || 0} total:${u.total_tokens || 0}`;
+        document.getElementById('lat').textContent = `${d.latency_ms} ms`;
+        document.getElementById('ses').textContent = `${sessionTokens} tokens`;
+        log.textContent += `AI: ${d.reply}\\n`;
+        log.textContent += `[${d.model} | ${d.tokens_per_sec} tok/s | ` +
+          `in:${u.prompt_tokens || 0} out:${u.completion_tokens || 0} | ${d.latency_ms} ms]\\n\\n`;
+      }
+    } catch (e) {
+      appendErr(`Network/Fetch error: ${e}`);
+      log.textContent += `ERROR: ${e}\\n\\n`;
+    }
+    log.scrollTop = log.scrollHeight;
+    return;
+  }
+  log.textContent += 'You: ' + text + '\\nAI: ';
   try {
-    const r = await fetch('/chat/direct', {
+    const r = await fetch('/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text, model })
+      body: JSON.stringify({ message: text, model, max_tokens })
     });
-    const d = await r.json();
-    if (!r.ok) {
-      const msgErr = `HTTP ${r.status}: ${d.detail || JSON.stringify(d)}`;
-      appendErr(msgErr);
-      log.textContent += 'ERROR: ' + msgErr + '\\n\\n';
-    } else {
-      const u = d.usage || {};
-      sessionTokens += (u.total_tokens || 0);
-      document.getElementById('spd').textContent = `${d.tokens_per_sec} tok/s`;
-      document.getElementById('tok').textContent =
-        `in:${u.prompt_tokens || 0} out:${u.completion_tokens || 0} total:${u.total_tokens || 0}`;
-      document.getElementById('lat').textContent = `${d.latency_ms} ms`;
-      document.getElementById('ses').textContent = `${sessionTokens} tokens`;
-      log.textContent += `AI: ${d.reply}\\n`;
-      log.textContent += `[${d.model} | ${d.tokens_per_sec} tok/s | ` +
-        `in:${u.prompt_tokens || 0} out:${u.completion_tokens || 0} | ${d.latency_ms} ms]\\n\\n`;
+    if (!r.ok || !r.body) {
+      const errText = await r.text();
+      appendErr(`HTTP ${r.status}: ${errText}`);
+      log.textContent += '\\nERROR: ' + errText + '\\n\\n';
+      return;
+    }
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split('\\n\\n');
+      buf = parts.pop() || '';
+      for (const part of parts) {
+        if (!part.startsWith('data: ')) continue;
+        const ev = JSON.parse(part.slice(6));
+        if (ev.error) {
+          appendErr(ev.error);
+          log.textContent += '\\nERROR: ' + ev.error + '\\n\\n';
+        } else if (ev.delta) {
+          log.textContent += ev.delta;
+          log.scrollTop = log.scrollHeight;
+        } else if (ev.done) {
+          sessionTokens += (ev.completion_tokens || 0);
+          document.getElementById('spd').textContent = `${ev.tokens_per_sec} tok/s`;
+          document.getElementById('tok').textContent = `out:${ev.completion_tokens || 0}`;
+          document.getElementById('lat').textContent = `${ev.latency_ms} ms`;
+          document.getElementById('ses').textContent = `${sessionTokens} tokens`;
+          log.textContent += `\\n[${model} | ${ev.tokens_per_sec} tok/s | ` +
+            `out:${ev.completion_tokens} | ${ev.latency_ms} ms]\\n\\n`;
+        }
+      }
     }
   } catch (e) {
     appendErr(`Network/Fetch error: ${e}`);
-    log.textContent += `ERROR: ${e}\\n\\n`;
+    log.textContent += `\\nERROR: ${e}\\n\\n`;
   }
   log.scrollTop = log.scrollHeight;
 }

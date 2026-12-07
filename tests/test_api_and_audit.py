@@ -4,7 +4,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from tiketrag.api.app import create_app
+from tiketrag.api.app import _safe_eval_expr, create_app
 from tiketrag.ingestion.connectors import FixtureConnector
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -75,3 +75,5 @@ def test_api_end_to_end_ingest_query_feedback_and_audit() -> None:
     assert "qwen3-4b-uncensored-q4" in chat_page.text
     assert "tok/s" in chat_page.text
     assert "errlog" in chat_page.text
+    assert 'id="tools"' in chat_page.text
+    assert _safe_eval_expr("40 + 2 * 3") == "46.0"
