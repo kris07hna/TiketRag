@@ -5,7 +5,9 @@ import uuid
 from dataclasses import asdict
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from tiketrag import __version__
@@ -68,6 +70,14 @@ class FeedbackRequest(BaseModel):
     query_id: str = Field(min_length=1)
     helpful: bool
     reason: str | None = None
+
+
+class DirectChatRequest(BaseModel):
+    """Direct chat message forwarded to the local LocalAI model."""
+
+    message: str = Field(min_length=1)
+    model: str = "qwen3-4b-uncensored-q4"
+    max_tokens: int = 512
 
 
 def create_app(
@@ -197,6 +207,75 @@ def create_app(
             "pending_jobs": len(outbox_repo.pending_jobs()),
             "dlq_items": len(outbox_repo.dlq_items()),
         }
+
+    @app.post("/chat/direct")
+    def direct_chat(req: DirectChatRequest) -> dict[str, str]:
+        try:
+            with httpx.Client(timeout=180.0, trust_env=False) as client:
+                resp = client.post(
+                    f"{cfg.localai_base_url.rstrip('/')}/v1/chat/completions",
+                    json={
+                        "model": req.model,
+                        "messages": [{"role": "user", "content": req.message}],
+                        "max_tokens": req.max_tokens,
+                        "temperature": 0.7,
+                    },
+                )
+                resp.raise_for_status()
+                content = str(resp.json()["choices"][0]["message"]["content"])
+                return {"model": req.model, "reply": content}
+        except (httpx.HTTPError, KeyError, IndexError) as exc:
+            raise HTTPException(status_code=502, detail=f"LocalAI error: {exc}") from exc
+
+    @app.get("/chat", response_class=HTMLResponse)
+    def chat_ui() -> str:
+        return """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>TiketRag Chat</title>
+<style>
+body {
+  font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto;
+  padding: 0 1rem; background: #0f172a; color: #e2e8f0;
+}
+#log {
+  border: 1px solid #334155; border-radius: 8px; padding: 1rem;
+  height: 380px; overflow-y: auto; background: #1e293b;
+  margin-bottom: 1rem; white-space: pre-wrap;
+}
+.row { display: flex; gap: .5rem; }
+input, select, button {
+  padding: .6rem; border-radius: 6px; border: 1px solid #475569;
+  background: #1e293b; color: #f8fafc;
+}
+input { flex: 1; }
+button { background: #2563eb; border: none; cursor: pointer; font-weight: 600; }
+</style></head><body>
+<h2>TiketRag — Local Uncensored Qwen3-4B Chat</h2>
+<div id="log"></div>
+<div class="row">
+  <select id="model">
+    <option value="qwen3-4b-uncensored-q4">qwen3-4b-uncensored-q4</option>
+    <option value="qwen3-0.6b-heretic">qwen3-0.6b-heretic</option>
+  </select>
+  <input id="msg" placeholder="Type a message..." />
+  <button onclick="send()">Send</button>
+</div>
+<script>
+const log = document.getElementById('log'), msg = document.getElementById('msg');
+async function send() {
+  const text = msg.value.trim(); if (!text) return; msg.value = '';
+  log.textContent += 'You: ' + text + '\\n';
+  const model = document.getElementById('model').value;
+  const r = await fetch('/chat/direct', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: text, model })
+  });
+  const d = await r.json();
+  log.textContent += 'AI: ' + (d.reply || d.detail) + '\\n\\n';
+  log.scrollTop = log.scrollHeight;
+}
+msg.addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
+</script></body></html>"""
 
     return app
 

@@ -69,3 +69,7 @@ def test_api_end_to_end_ingest_query_feedback_and_audit() -> None:
     )
     assert fb_resp.status_code == 200
     assert fb_resp.json()["recorded"] is True
+
+    chat_page = client.get("/chat")
+    assert chat_page.status_code == 200
+    assert "qwen3-4b-uncensored-q4" in chat_page.text
