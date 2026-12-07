@@ -18,10 +18,35 @@ class IngestionSummary:
     failed: int = 0
 
 
+def chunk_text(text: str, chunk_size: int = 700, overlap: int = 100) -> list[str]:
+    """Split long text into overlapping chunks without breaking words."""
+    cleaned = text.strip()
+    if len(cleaned) <= chunk_size:
+        return [cleaned] if cleaned else []
+
+    chunks: list[str] = []
+    start = 0
+    while start < len(cleaned):
+        end = min(len(cleaned), start + chunk_size)
+        if end < len(cleaned):
+            split_at = cleaned.rfind(" ", start, end)
+            if split_at > start + chunk_size // 2:
+                end = split_at
+        chunk = cleaned[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= len(cleaned):
+            break
+        start = max(end - overlap, start + 1)
+    return chunks
+
+
 def extract_passages(
     ticket: TicketTree,
     embedding_model: str = "nomic-embed-text",
     index_version: str = "v1",
+    chunk_size: int = 700,
+    overlap: int = 100,
 ) -> list[PassageRecord]:
     """Decompose a TicketTree into versioned, ACL-scoped searchable passages."""
     base_kwargs = {
@@ -39,15 +64,24 @@ def extract_passages(
     passages: list[PassageRecord] = []
 
     if ticket.description and ticket.description.text.strip():
-        passages.append(
-            PassageRecord(
-                passage_id=f"{ticket.ticket_id}::desc::{ticket.source_version}",
-                section=SectionType.DESCRIPTION,
-                section_ref="Description",
-                text=f"{ticket.title}\n{ticket.description.text}",
-                **base_kwargs,  # type: ignore[arg-type]
+        full_desc = f"{ticket.title}\n{ticket.description.text}"
+        desc_chunks = chunk_text(full_desc, chunk_size=chunk_size, overlap=overlap)
+        for idx, chunk in enumerate(desc_chunks):
+            ref = (
+                "Description"
+                if len(desc_chunks) == 1
+                else f"Description (part {idx + 1}/{len(desc_chunks)})"
             )
-        )
+            pid_suffix = "" if len(desc_chunks) == 1 else f"::c{idx}"
+            passages.append(
+                PassageRecord(
+                    passage_id=f"{ticket.ticket_id}::desc::{ticket.source_version}{pid_suffix}",
+                    section=SectionType.DESCRIPTION,
+                    section_ref=ref,
+                    text=chunk,
+                    **base_kwargs,  # type: ignore[arg-type]
+                )
+            )
 
     fields_summary = (
         f"Title: {ticket.title} | Status: {ticket.fields.status} | "
@@ -67,15 +101,26 @@ def extract_passages(
 
     for comment in ticket.comments:
         if comment.body.strip():
-            passages.append(
-                PassageRecord(
-                    passage_id=f"{ticket.ticket_id}::comment::{comment.comment_id}::{ticket.source_version}",
-                    section=SectionType.COMMENT,
-                    section_ref=f"Comment #{comment.comment_id}",
-                    text=comment.body,
-                    **base_kwargs,  # type: ignore[arg-type]
+            c_chunks = chunk_text(comment.body, chunk_size=chunk_size, overlap=overlap)
+            for idx, chunk in enumerate(c_chunks):
+                ref = (
+                    f"Comment #{comment.comment_id}"
+                    if len(c_chunks) == 1
+                    else f"Comment #{comment.comment_id} (part {idx + 1}/{len(c_chunks)})"
                 )
-            )
+                pid_suffix = "" if len(c_chunks) == 1 else f"::c{idx}"
+                passages.append(
+                    PassageRecord(
+                        passage_id=(
+                            f"{ticket.ticket_id}::comment::{comment.comment_id}"
+                            f"::{ticket.source_version}{pid_suffix}"
+                        ),
+                        section=SectionType.COMMENT,
+                        section_ref=ref,
+                        text=chunk,
+                        **base_kwargs,  # type: ignore[arg-type]
+                    )
+                )
 
     if ticket.reproduction_steps:
         steps_text = "\n".join(

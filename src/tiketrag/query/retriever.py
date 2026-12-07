@@ -14,7 +14,7 @@ class HybridRetriever:
         graph_store: GraphStore,
         vector_store: VectorStore,
         embedder: Embedder,
-        max_items: int = 4,
+        max_items: int = 5,
     ) -> None:
         self._graph = graph_store
         self._vector = vector_store

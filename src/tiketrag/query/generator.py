@@ -113,8 +113,8 @@ class LocalAIAnswerModel:
         base_url: str = "http://localhost:8080",
         model_name: str = "qwen3-4b-uncensored-q4",
         index_version: str = "v1",
-        max_tokens: int = 380,
-        max_passage_chars: int = 350,
+        max_tokens: int = 512,
+        max_passage_chars: int = 900,
         client: httpx.Client | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
