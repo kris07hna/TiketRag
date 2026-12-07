@@ -5,7 +5,7 @@ import re
 from tiketrag.query.acl import validate_acl_context
 from tiketrag.schemas import ACLContext, Priority, QueryIntent, QueryPlan
 
-_TICKET_ID_RE = re.compile(r"\b([A-Z]{2,10}-\d+)\b")
+_TICKET_ID_RE = re.compile(r"\b([A-Z][A-Z0-9_-]{1,15}-\d+)\b")
 _ROOT_CAUSE_RE = re.compile(r"root_cause\s*[:=]\s*([A-Za-z0-9 _-]+)", re.IGNORECASE)
 _IMPACT_RE = re.compile(r"impact(?:_area)?\s*[:=]\s*([A-Za-z0-9 _-]+)", re.IGNORECASE)
 
