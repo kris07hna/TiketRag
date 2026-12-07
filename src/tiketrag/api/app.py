@@ -209,7 +209,8 @@ def create_app(
         }
 
     @app.post("/chat/direct")
-    def direct_chat(req: DirectChatRequest) -> dict[str, str]:
+    def direct_chat(req: DirectChatRequest) -> dict[str, Any]:
+        t0 = time.perf_counter()
         try:
             with httpx.Client(timeout=180.0, trust_env=False) as client:
                 resp = client.post(
@@ -222,10 +223,34 @@ def create_app(
                     },
                 )
                 resp.raise_for_status()
-                content = str(resp.json()["choices"][0]["message"]["content"])
-                return {"model": req.model, "reply": content}
-        except (httpx.HTTPError, KeyError, IndexError) as exc:
-            raise HTTPException(status_code=502, detail=f"LocalAI error: {exc}") from exc
+                payload = resp.json()
+                content = str(payload["choices"][0]["message"]["content"])
+                usage = payload.get("usage") or {}
+                prompt_tokens = int(usage.get("prompt_tokens", 0))
+                completion_tokens = int(usage.get("completion_tokens", 0))
+                total_tokens = int(usage.get("total_tokens", prompt_tokens + completion_tokens))
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                tok_per_sec = (
+                    round(completion_tokens / (elapsed_ms / 1000.0), 2)
+                    if elapsed_ms > 0 and completion_tokens > 0
+                    else 0.0
+                )
+                return {
+                    "model": req.model,
+                    "reply": content,
+                    "latency_ms": elapsed_ms,
+                    "tokens_per_sec": tok_per_sec,
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
+                    },
+                }
+        except httpx.HTTPStatusError as exc:
+            detail = f"HTTP {exc.response.status_code} from {exc.request.url}: {exc.response.text}"
+            raise HTTPException(status_code=502, detail=detail) from exc
+        except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=f"{type(exc).__name__}: {exc}") from exc
 
     @app.get("/chat", response_class=HTMLResponse)
     def chat_ui() -> str:
@@ -233,23 +258,44 @@ def create_app(
 <html lang="en"><head><meta charset="utf-8"><title>TiketRag Chat</title>
 <style>
 body {
-  font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto;
+  font-family: system-ui, sans-serif; max-width: 860px; margin: 1.5rem auto;
   padding: 0 1rem; background: #0f172a; color: #e2e8f0;
 }
+.stats {
+  display: flex; flex-wrap: wrap; gap: 1rem; background: #1e293b;
+  border: 1px solid #334155; border-radius: 8px; padding: .75rem 1rem;
+  margin-bottom: .75rem; font-size: .9rem;
+}
+.stat-val { color: #38bdf8; font-weight: 700; }
 #log {
   border: 1px solid #334155; border-radius: 8px; padding: 1rem;
-  height: 380px; overflow-y: auto; background: #1e293b;
-  margin-bottom: 1rem; white-space: pre-wrap;
+  height: 320px; overflow-y: auto; background: #1e293b;
+  margin-bottom: .75rem; white-space: pre-wrap;
 }
-.row { display: flex; gap: .5rem; }
+.meta { color: #94a3b8; font-size: .82rem; }
+.row { display: flex; gap: .5rem; margin-bottom: .75rem; }
 input, select, button {
   padding: .6rem; border-radius: 6px; border: 1px solid #475569;
   background: #1e293b; color: #f8fafc;
 }
 input { flex: 1; }
 button { background: #2563eb; border: none; cursor: pointer; font-weight: 600; }
+.err-panel {
+  border: 1px solid #7f1d1d; background: #1f1215; border-radius: 8px;
+  padding: .75rem 1rem; font-family: monospace; font-size: .82rem;
+  max-height: 160px; overflow-y: auto; color: #fca5a5; white-space: pre-wrap;
+}
+.err-hdr {
+  display: flex; justify-content: space-between; align-items: center; margin-bottom: .4rem;
+}
 </style></head><body>
 <h2>TiketRag — Local Uncensored Qwen3-4B Chat</h2>
+<div class="stats">
+  <div>Speed: <span id="spd" class="stat-val">-- tok/s</span></div>
+  <div>Last Tokens: <span id="tok" class="stat-val">--</span></div>
+  <div>Latency: <span id="lat" class="stat-val">-- ms</span></div>
+  <div>Session Total: <span id="ses" class="stat-val">0 tokens</span></div>
+</div>
 <div id="log"></div>
 <div class="row">
   <select id="model">
@@ -259,19 +305,53 @@ button { background: #2563eb; border: none; cursor: pointer; font-weight: 600; }
   <input id="msg" placeholder="Type a message..." />
   <button onclick="send()">Send</button>
 </div>
+<div class="err-hdr">
+  <strong>Error &amp; Debug Log</strong>
+  <button onclick="document.getElementById('errlog').textContent='No errors.'"
+          style="padding:.25rem .6rem;background:#334155">Clear</button>
+</div>
+<div id="errlog" class="err-panel">No errors.</div>
 <script>
 const log = document.getElementById('log'), msg = document.getElementById('msg');
+const errlog = document.getElementById('errlog');
+let sessionTokens = 0;
+function appendErr(text) {
+  const ts = new Date().toISOString();
+  if (errlog.textContent === 'No errors.') errlog.textContent = '';
+  errlog.textContent += `[${ts}] ${text}\\n`;
+  errlog.scrollTop = errlog.scrollHeight;
+}
 async function send() {
   const text = msg.value.trim(); if (!text) return; msg.value = '';
   log.textContent += 'You: ' + text + '\\n';
   const model = document.getElementById('model').value;
-  const r = await fetch('/chat/direct', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message: text, model })
-  });
-  const d = await r.json();
-  log.textContent += 'AI: ' + (d.reply || d.detail) + '\\n\\n';
+  try {
+    const r = await fetch('/chat/direct', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: text, model })
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      const msgErr = `HTTP ${r.status}: ${d.detail || JSON.stringify(d)}`;
+      appendErr(msgErr);
+      log.textContent += 'ERROR: ' + msgErr + '\\n\\n';
+    } else {
+      const u = d.usage || {};
+      sessionTokens += (u.total_tokens || 0);
+      document.getElementById('spd').textContent = `${d.tokens_per_sec} tok/s`;
+      document.getElementById('tok').textContent =
+        `in:${u.prompt_tokens || 0} out:${u.completion_tokens || 0} total:${u.total_tokens || 0}`;
+      document.getElementById('lat').textContent = `${d.latency_ms} ms`;
+      document.getElementById('ses').textContent = `${sessionTokens} tokens`;
+      log.textContent += `AI: ${d.reply}\\n`;
+      log.textContent += `[${d.model} | ${d.tokens_per_sec} tok/s | ` +
+        `in:${u.prompt_tokens || 0} out:${u.completion_tokens || 0} | ${d.latency_ms} ms]\\n\\n`;
+    }
+  } catch (e) {
+    appendErr(`Network/Fetch error: ${e}`);
+    log.textContent += `ERROR: ${e}\\n\\n`;
+  }
   log.scrollTop = log.scrollHeight;
 }
 msg.addEventListener('keydown', e => { if (e.key === 'Enter') send(); });

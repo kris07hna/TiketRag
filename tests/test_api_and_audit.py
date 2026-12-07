@@ -73,3 +73,5 @@ def test_api_end_to_end_ingest_query_feedback_and_audit() -> None:
     chat_page = client.get("/chat")
     assert chat_page.status_code == 200
     assert "qwen3-4b-uncensored-q4" in chat_page.text
+    assert "tok/s" in chat_page.text
+    assert "errlog" in chat_page.text
