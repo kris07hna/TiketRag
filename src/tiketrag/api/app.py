@@ -22,6 +22,7 @@ from tiketrag.ingestion.vector_indexer import (
     VectorStore,
 )
 from tiketrag.query.acl import AuthorizationError
+from tiketrag.query.cache import ACLScopedQueryCache
 from tiketrag.query.generator import (
     AnswerModel,
     DeterministicExtractiveAnswerModel,
@@ -109,7 +110,10 @@ def create_app(
     )
     parser = QueryParser()
     retriever = HybridRetriever(graph_store=graph, vector_store=vector, embedder=emb)
-    generator = GroundedAnswerGenerator(model=model, index_version=cfg.index_version)
+    generator = GroundedAnswerGenerator(
+        model=model, index_version=cfg.index_version, fast_path=True
+    )
+    query_cache = ACLScopedQueryCache()
     audit_store = AuditStore()
 
     app = FastAPI(
@@ -125,6 +129,7 @@ def create_app(
     @app.post("/ingest/tickets")
     def ingest_tickets(req: IngestTicketsRequest) -> dict[str, int]:
         summary = pipeline.ingest_batch(req.tickets, trace_id=req.trace_id)
+        query_cache.invalidate_all()
         return asdict(summary)
 
     @app.post("/ingest/plane")
@@ -139,6 +144,7 @@ def create_app(
         )
         tickets = connector.fetch_tickets()
         summary = pipeline.ingest_batch(tickets, trace_id=str(uuid.uuid4()))
+        query_cache.invalidate_all()
         return asdict(summary)
 
     @app.post("/query", response_model=CitedAnswer)
@@ -148,8 +154,12 @@ def create_app(
         acl = ACLContext(user_id=req.user_id, tenant_id=req.tenant_id, groups=req.groups)
         try:
             plan = parser.parse(query_id=query_id, question=req.question, acl=acl)
+            cached = query_cache.get(acl, req.question)
+            if cached is not None:
+                return cached
             bundle = retriever.retrieve(plan)
             answer = generator.answer(plan, bundle)
+            query_cache.put(acl, req.question, answer)
         except AuthorizationError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
