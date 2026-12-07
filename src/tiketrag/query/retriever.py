@@ -1,9 +1,10 @@
-"""Hybrid retriever combining Qdrant vector search, exact filters, and Neo4j traversal."""
+"""Hybrid retriever combining Qdrant vector search, Neo4j traversal, and BM25+RRF reranking."""
 
 from tiketrag.ingestion.graph_writer import GraphStore
-from tiketrag.ingestion.vector_indexer import Embedder, VectorHit, VectorStore
+from tiketrag.ingestion.vector_indexer import Embedder, VectorStore
 from tiketrag.query.acl import validate_acl_context
-from tiketrag.schemas import EvidenceBundle, EvidenceItem, QueryIntent, QueryPlan, SectionType
+from tiketrag.query.reranker import bm25_rrf_rerank
+from tiketrag.schemas import EvidenceBundle, EvidenceItem, QueryPlan
 
 
 class HybridRetriever:
@@ -37,14 +38,19 @@ class HybridRetriever:
         hits = self._vector.search_passages(
             query_vector=query_vec,
             acl=plan.acl_context,
-            top_k=self._max_items * 2,
+            top_k=self._max_items * 3,
             priority=prio,
             root_cause=plan.root_cause,
             impact_area=plan.impact_area,
             ticket_ids=list(allowed_ticket_ids) if plan.ticket_ids else None,
         )
 
-        ranked = _rank_and_dedup(hits, plan.intent, self._max_items)
+        ranked = bm25_rrf_rerank(
+            query=plan.raw_question,
+            hits=hits,
+            intent=plan.intent,
+            max_items=self._max_items,
+        )
         items = [
             EvidenceItem(
                 passage_id=h.passage_id,
@@ -58,24 +64,3 @@ class HybridRetriever:
             for h in ranked
         ]
         return EvidenceBundle(query_id=plan.query_id, items=items)
-
-
-_INTENT_SECTION_BONUS: dict[tuple[QueryIntent, SectionType], float] = {
-    (QueryIntent.REPRODUCTION_STEPS, SectionType.REPRODUCTION_STEPS): 0.25,
-    (QueryIntent.COMMENTS, SectionType.COMMENT): 0.20,
-    (QueryIntent.ROOT_CAUSE, SectionType.FIELDS): 0.20,
-}
-
-
-def _rank_and_dedup(hits: list[VectorHit], intent: QueryIntent, max_items: int) -> list[VectorHit]:
-    seen: set[str] = set()
-    scored: list[tuple[float, VectorHit]] = []
-    for hit in hits:
-        if hit.passage_id in seen:
-            continue
-        seen.add(hit.passage_id)
-        bonus = _INTENT_SECTION_BONUS.get((intent, hit.section), 0.0)
-        scored.append((hit.score + bonus, hit))
-
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    return [pair[1] for pair in scored[:max_items]]

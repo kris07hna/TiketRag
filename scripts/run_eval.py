@@ -69,6 +69,8 @@ def run_evaluation(
     valid_citations = 0
     abstained = 0
     unauthorized_leaks = 0
+    recall_hits = 0
+    reciprocal_ranks: list[float] = []
     results: list[dict[str, Any]] = []
 
     for idx, item in enumerate(eval_items, start=1):
@@ -89,6 +91,14 @@ def run_evaluation(
             valid_citations += 1
         if answer.abstained:
             abstained += 1
+
+        retrieved_tids = [ev.ticket_id for ev in bundle.items]
+        if expected_tid in retrieved_tids:
+            recall_hits += 1
+            first_rank = retrieved_tids.index(expected_tid) + 1
+            reciprocal_ranks.append(1.0 / first_rank)
+        else:
+            reciprocal_ranks.append(0.0)
 
         # Cross-user ACL isolation check on restricted SECURITY tickets
         if item.get("expect_abstain_for_unauthorized"):
@@ -117,13 +127,16 @@ def run_evaluation(
     p95_idx = min(len(sorted_lat) - 1, int(0.95 * len(sorted_lat))) if sorted_lat else 0
     p95 = sorted_lat[p95_idx] if sorted_lat else 0.0
 
+    n_eval = max(1, len(eval_items))
     report: dict[str, Any] = {
         "provider": provider,
         "model": model.model_version,
         "tickets_ingested": ingest_summary.processed,
         "ingest_ms": ingest_ms,
         "eval_questions": len(eval_items),
-        "citation_valid_rate": round(valid_citations / max(1, len(eval_items)), 3),
+        "recall_at_k": round(recall_hits / n_eval, 3),
+        "mrr": round(sum(reciprocal_ranks) / n_eval, 3),
+        "citation_valid_rate": round(valid_citations / n_eval, 3),
         "abstained_count": abstained,
         "unauthorized_leaks": unauthorized_leaks,
         "latency_p50_ms": round(p50, 2),

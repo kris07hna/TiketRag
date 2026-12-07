@@ -1,5 +1,7 @@
 """Idempotent ingestion pipeline coordinating Outbox, GraphStore, and VectorStore."""
 
+import re
+import unicodedata
 from dataclasses import dataclass
 
 from tiketrag.ingestion.graph_writer import GraphStore
@@ -18,9 +20,22 @@ class IngestionSummary:
     failed: int = 0
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_MULTI_SPACE_RE = re.compile(r"[ \t]+")
+
+
+def normalize_ticket_text(text: str) -> str:
+    """Strip HTML tags, normalize Unicode (NFKC), and collapse extra whitespace."""
+    normalized = unicodedata.normalize("NFKC", text)
+    no_html = _HTML_TAG_RE.sub(" ", normalized)
+    collapsed = _MULTI_SPACE_RE.sub(" ", no_html)
+    lines = [line.strip() for line in collapsed.splitlines() if line.strip()]
+    return "\n".join(lines)
+
+
 def chunk_text(text: str, chunk_size: int = 700, overlap: int = 100) -> list[str]:
     """Split long text into overlapping chunks without breaking words."""
-    cleaned = text.strip()
+    cleaned = normalize_ticket_text(text)
     if len(cleaned) <= chunk_size:
         return [cleaned] if cleaned else []
 

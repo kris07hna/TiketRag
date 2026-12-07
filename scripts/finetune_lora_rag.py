@@ -95,7 +95,7 @@ def main() -> None:
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    dtype = torch.bfloat16 if not torch.cuda.is_available() else torch.float16
+    dtype = torch.float32 if not torch.cuda.is_available() else torch.float16
     base_model = AutoModelForCausalLM.from_pretrained(
         args.model,
         cache_dir=args.cache_dir,
@@ -125,7 +125,8 @@ def main() -> None:
         learning_rate=args.lr,
         logging_steps=1,
         save_strategy="no",
-        bf16=not torch.cuda.is_available(),
+        bf16=False,
+        fp16=torch.cuda.is_available(),
         use_cpu=not torch.cuda.is_available(),
         report_to="none",
         dataloader_pin_memory=False,
